@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+.DS_Store
+Testing documents/
+Content_Aware_Grading-_System/
