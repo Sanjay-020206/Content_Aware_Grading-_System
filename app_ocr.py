@@ -70,7 +70,7 @@ def load_ocr_model():
 def load_context_model():
     return ContextEvaluator()
 
-@st.cache_resource(show_spinner="Initializing Diagram/CV Modules...")
+# Temporarily removed cache so the new method is loaded
 def load_diagram_model():
     return DiagramDetector()
 
@@ -115,37 +115,57 @@ with col1:
         placeholder="Enter the correct answer here. The AI will evaluate the uploaded text against this meaning."
     )
     
+    st.markdown("**Expected Diagram (Optional)**")
+    model_diagram_file = st.file_uploader("Upload Model Diagram for Comparison", type=["jpg", "jpeg", "png"])
+    if model_diagram_file:
+        st.image(Image.open(model_diagram_file), caption="Expected Diagram", use_container_width=True)
+    
     st.markdown("---")
     
-    st.markdown("**Student Answer Sheet**")
-    uploaded_file = st.file_uploader("Choose a handwritten image or PDF...", type=["jpg", "jpeg", "png", "pdf"])
-    
-    if uploaded_file is not None:
-        if uploaded_file.name.lower().endswith(('.png', '.jpg', '.jpeg')):
-            image = Image.open(uploaded_file)
-            st.image(image, caption="Uploaded Answer Sheet", use_container_width=True)
-        else:
-            st.info("PDF Document Uploaded - Click 'Evaluate Now' on the right to start extraction.")
+    st.markdown("**Student Answer Sheets**")
+    uploaded_files = st.file_uploader(
+        "Upload one or more handwritten images/PDFs...", 
+        type=["jpg", "jpeg", "png", "pdf"],
+        accept_multiple_files=True
+    )
 
 with col2:
-    st.markdown("### 2. Extracted Text & Grading")
+    st.markdown("### 2. Batch Evaluation & Dashboard")
     
-    if uploaded_file is not None and models_loaded:
-        if st.button("Evaluate Now", type="primary"):
+    if uploaded_files and models_loaded:
+        if st.button("Evaluate All", type="primary"):
             if not expected_answer.strip():
                 st.warning("Please provide an Expected Answer to evaluate against!")
             else:
-                with st.spinner("Analyzing handwriting formatting and running inference..."):
+                import fitz
+                import uuid
+                import pandas as pd
+                
+                start_time = time.time()
+                results = []
+                
+                # Save model diagram if uploaded
+                model_diagram_path = None
+                if model_diagram_file:
+                    model_diagram_path = f"temp_model_img_{uuid.uuid4().hex}.jpg"
+                    with open(model_diagram_path, "wb") as f:
+                        f.write(model_diagram_file.getvalue())
+
+                progress_bar = st.progress(0)
+                status_text = st.empty()
+                
+                total_files = len(uploaded_files)
+                req_diagram = diagram_model.expects_diagram(expected_answer)
+
+                for i, uploaded_file in enumerate(uploaded_files):
+                    status_text.text(f"Analyzing {uploaded_file.name} ({i+1}/{total_files})....")
+                    extracted_text = ""
+                    has_diagram = False
+                    student_diagram_path = None
+                    
                     try:
-                        import fitz
-                        import uuid
-                        start_time = time.time()
-                        extracted_text = ""
-                        has_diagram = False
-                        
                         if uploaded_file.name.lower().endswith(".pdf"):
                             doc = fitz.open(stream=uploaded_file.getvalue(), filetype="pdf")
-                            # Extract rendering at an optimized DPI to save scaling logic and speed up inference
                             for page_num in range(len(doc)):
                                 page = doc.load_page(page_num)
                                 pix = page.get_pixmap(dpi=150)
@@ -155,13 +175,16 @@ with col2:
                                     
                                 if diagram_model.detect_diagram(tmp_path):
                                     has_diagram = True
+                                    if student_diagram_path is None:
+                                        student_diagram_path = tmp_path
                                     
                                 extracted_text += ocr_model.extract_text_from_image(tmp_path) + "\n"
                                 
                                 try:
-                                    os.unlink(tmp_path)
-                                except Exception as cleanup_err:
-                                    print(f"Warning: could not delete {tmp_path} - {cleanup_err}")
+                                    if tmp_path != student_diagram_path:
+                                        os.unlink(tmp_path)
+                                except:
+                                    pass
                         else:
                             tmp_path = f"temp_img_{uuid.uuid4().hex}.jpg"
                             with open(tmp_path, "wb") as f:
@@ -169,60 +192,120 @@ with col2:
 
                             if diagram_model.detect_diagram(tmp_path):
                                 has_diagram = True
+                                student_diagram_path = tmp_path
                                 
                             extracted_text = ocr_model.extract_text_from_image(tmp_path)
                             
                             try:
-                                os.unlink(tmp_path)
-                            except Exception as cleanup_err:
-                                print(f"Warning: could not delete {tmp_path} - {cleanup_err}")
+                                if tmp_path != student_diagram_path:
+                                    os.unlink(tmp_path)
+                            except:
+                                pass
                         
-                        # 2. Evaluation
+                        # Evaluation
                         if extracted_text.strip():
-                            st.markdown(f'<div class="extracted-text-box">{extracted_text}</div>', unsafe_allow_html=True)
+                            # 1. Context Score
+                            context_score = context_model.evaluate_similarity(expected_answer, extracted_text)
                             
-                            score = context_model.evaluate_similarity(expected_answer, extracted_text)
-                            label = context_model.generate_score_label(score)
-                            
-                            req_diagram = diagram_model.expects_diagram(expected_answer)
-                            
+                            # 2. Keyword Coverage
                             f_kws, t_kws, kw_cov, missing_kws = keyword_model.evaluate_keywords(expected_answer, extracted_text)
                             
-                            diagram_status = ""
+                            # 3. Diagram Score
+                            diagram_score = 0.0
+                            diagram_label = "N/A"
                             if req_diagram:
                                 if has_diagram:
-                                    diagram_status = "<span style='color: #2ecc71;'><b>Yes (Detected correctly)</b></span>"
+                                    if model_diagram_path and student_diagram_path:
+                                        comparison = diagram_model.compare_diagrams(student_diagram_path, model_diagram_path)
+                                        diagram_score = comparison['score']
+                                        diagram_label = comparison['label']
+                                    else:
+                                        diagram_score = 1.0 # Give full credit if no model to compare against but detected
+                                        diagram_label = "Detected (No Model)"
                                 else:
-                                    diagram_status = "<span style='color: #e74c3c;'><b>No (Missing requested diagram)</b></span>"
+                                    diagram_score = 0.0
+                                    diagram_label = "Missing"
+
+                            # Calculate Final Aggregate Score (out of 100)
+                            # Weights: Context=60%, Keywords=30%, Diagram=10% (if required)
+                            if req_diagram:
+                                final_score = (context_score * 60) + (kw_cov * 30) + (diagram_score * 10)
                             else:
-                                if has_diagram:
-                                    diagram_status = "<span style='color: #f39c12;'><b>Yes (Extra drawing detected)</b></span>"
-                                else:
-                                    diagram_status = "<span>No (None expected)</span>"
-                            
-                            end_time = time.time()
-                            st.success(f"Grading complete in {end_time - start_time:.2f} seconds!")
-                            
-                            missing_str = ", ".join(missing_kws) if missing_kws else "None"
-                            
-                            score_html = f"""
-                            <div class="score-box">
-                                <strong>Context Similarity Score:</strong> {score} ({score*100:.2f}%)<br>
-                                <strong>Technical Keyword Match:</strong> {f_kws}/{t_kws} expected words ({kw_cov*100:.1f}%)<br>
-                                <strong>Missing Core Concepts:</strong> <span style='color: #e74c3c;'>{missing_str}</span><br>
-                                <strong>Diagram Expected by Question:</strong> {"Yes" if req_diagram else "No"}<br>
-                                <strong>Student Diagram Found:</strong> {diagram_status}<br><br>
-                                <strong>System Grade:</strong> {label}
-                            </div>
-                            """
-                            st.markdown(score_html, unsafe_allow_html=True)
-                            
+                                # Distribute weights if diagram isn't required
+                                final_score = (context_score * 70) + (kw_cov * 30)
+                                
+                            results.append({
+                                "Student Name": uploaded_file.name.rsplit('.', 1)[0],
+                                "Total Score (%)": round(final_score, 1),
+                                "Context Sync (%)": round(context_score * 100, 1),
+                                "Keywords Found": f"{f_kws}/{t_kws}",
+                                "Diagram Status": diagram_label,
+                                "System Grade": context_model.generate_score_label(final_score / 100.0)
+                            })
                         else:
-                            st.warning("No readable text could be found in this image.")
+                            results.append({
+                                "Student Name": uploaded_file.name.rsplit('.', 1)[0],
+                                "Total Score (%)": 0,
+                                "Context Sync (%)": 0,
+                                "Keywords Found": "0",
+                                "Diagram Status": "No Text Found",
+                                "System Grade": "Fail"
+                            })
                             
                     except Exception as e:
-                        st.error(f"Error during extraction/evaluation: {e}")
+                        print(f"Error processing {uploaded_file.name}: {e}")
+                        results.append({
+                                "Student Name": uploaded_file.name.rsplit('.', 1)[0],
+                                "Total Score (%)": 0,
+                                "Context Sync (%)": 0,
+                                "Keywords Found": "Error",
+                                "Diagram Status": "Error",
+                                "System Grade": "Error"
+                        })
+                    finally:
+                        # Cleanup student diagram 
+                        try:
+                            if student_diagram_path and os.path.exists(student_diagram_path):
+                                os.unlink(student_diagram_path)
+                        except:
+                            pass
+                        
+                    progress_bar.progress((i + 1) / total_files)
+                
+                # Cleanup model
+                try:
+                    if model_diagram_path and os.path.exists(model_diagram_path):
+                        os.unlink(model_diagram_path)
+                except:
+                    pass
+
+                end_time = time.time()
+                status_text.empty()
+                progress_bar.empty()
+                st.success(f"Batch Grading complete in {end_time - start_time:.2f} seconds!")
+
+                if results:
+                    df = pd.DataFrame(results)
+                    
+                    # Dashboard Metrics
+                    avg_score = df["Total Score (%)"].mean()
+                    high_score = df["Total Score (%)"].max()
+                    low_score = df["Total Score (%)"].min()
+                    
+                    st.markdown("#### Class Performance Insights")
+                    m1, m2, m3 = st.columns(3)
+                    m1.metric("Average Score", f"{avg_score:.1f}%")
+                    m2.metric("Highest Score", f"{high_score:.1f}%")
+                    m3.metric("Lowest Score", f"{low_score:.1f}%")
+                    
+                    st.markdown("#### Score Distribution")
+                    chart_df = df.set_index("Student Name")[["Total Score (%)"]]
+                    st.bar_chart(chart_df)
+
+                    st.markdown("#### Detailed Grades")
+                    st.dataframe(df, use_container_width=True)
+
     elif not models_loaded:
         st.info("Waiting for models to load...")
     else:
-        st.info("Please provide the model answer and upload an image to see the grading.")
+        st.info("Please provide the model answers and upload student scripts to see the dashboard.")
